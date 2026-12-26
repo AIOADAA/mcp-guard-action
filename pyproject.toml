@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-guard-action"
+version = "1.0.0"
+description = "Offline drift monitor for MCP configurations and AI skills"
+authors = [{name = "Dohyeon Kim / AIOADAA"}]
+requires-python = ">=3.11"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.scripts]
+mcp-guard-action = "mcp_guard_action.cli:main"
+
+[tool.setuptools]
+packages = ["mcp_guard_action"]

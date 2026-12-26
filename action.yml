@@ -1,0 +1,50 @@
+name: MCP Guard
+description: Compare MCP and AI skill files with a reviewed lock and check static policy.
+author: Dohyeon Kim / AIOADAA
+branding:
+  icon: shield
+  color: blue
+inputs:
+  directory:
+    description: Repository directory inside the runner workspace
+    default: "."
+  lock:
+    description: Lock file relative to the repository
+    default: mcp.lock.json
+  baseline-directory:
+    description: Optional trusted checkout containing the reference lock
+    default: ""
+  format:
+    description: "Report format (gha, text, json or sarif)"
+    default: gha
+  webhook-dry-run:
+    description: Print count-only Discord and Slack JSON to stderr
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Compare snapshot and check policy
+      shell: bash
+      env:
+        GUARD_ROOT: ${{ inputs.directory }}
+        GUARD_LOCK: ${{ inputs.lock }}
+        GUARD_BASE: ${{ inputs.baseline-directory }}
+        GUARD_FORMAT: ${{ inputs.format }}
+        GUARD_PREVIEW: ${{ inputs.webhook-dry-run }}
+      run: |
+        set -euo pipefail
+        args=(check "--root=$GUARD_ROOT" "--lock=$GUARD_LOCK" "--format=$GUARD_FORMAT")
+        if [[ -n "$GUARD_BASE" ]]; then
+          args+=("--baseline-root=$GUARD_BASE")
+        fi
+        if [[ "$GUARD_PREVIEW" == true ]]; then
+          args+=(--webhook-dry-run)
+        fi
+        python3 -I -S -c '
+        import os, sys
+        if sys.version_info < (3, 11):
+            sys.exit(2)
+        sys.path.insert(0, os.environ["GITHUB_ACTION_PATH"])
+        from mcp_guard_action.cli import main
+        sys.exit(main())
+        ' "${args[@]}"
