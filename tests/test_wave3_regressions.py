@@ -50,3 +50,16 @@ class Wave3AuditRegressions(unittest.TestCase):
                 reporters.gha([{"rule": "SR-09", "path": "a.md", "line": bad_line}])
             with self.subTest(bad_line=bad_line), self.assertRaises(ValueError):
                 reporters.sarif([{"rule": "SR-09", "path": "a.md", "line": bad_line}])
+
+    def test_w5_percent_encoded_imds_detected(self):
+        self.assertIn("IMDS", list(monitor._endpoint("https://%31%36%39.254.169.254/latest/meta-data/")))
+        self.assertIn("IMDS", list(monitor._endpoint("https://%2531%2536%2539.254.169.254/")))
+        self.assertEqual(list(monitor._endpoint("https://example.com/api")), [])
+
+    def test_w5_sarif_windows_separator_normalized(self):
+        import os
+        from unittest.mock import patch
+        with patch.object(os, "name", "nt"):
+            doc = reporters.sarif([{"rule": "SR-09", "path": r"skills\demo.md", "line": 1}])
+            uri = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            self.assertEqual(uri, "skills/demo.md")

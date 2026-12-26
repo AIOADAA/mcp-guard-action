@@ -53,7 +53,8 @@ def sarif(findings):
     results = []
     for item in items:
         code = item["rule"]
-        location = {"artifactLocation": {"uri": quote_from_bytes(os.fsencode(item["path"]), safe="/")},
+        norm_path = item["path"].replace("\\", "/") if os.name == "nt" else item["path"]
+        location = {"artifactLocation": {"uri": quote_from_bytes(os.fsencode(norm_path), safe="/")},
                     "region": {"startLine": item["line"]}}
         results.append({"ruleId": code, "ruleIndex": codes.index(code), "level": "error",
                         "message": {"text": RULES[code]},

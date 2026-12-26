@@ -10,7 +10,7 @@ import stat
 import tempfile
 import unicodedata
 from pathlib import Path, PureWindowsPath
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 DEFAULT_PATHS = ("mcp.json", ".cursor/mcp.json", "claude_desktop_config.json", "skills")
 LOCK = "mcp.lock.json"
@@ -226,7 +226,12 @@ def _endpoint(url):
     has_backslash = "\\" in url
     try:
         parts = urlsplit(url)
-        host = (parts.hostname or "").lower().rstrip(".")
+        raw_host = (parts.hostname or "").lower().rstrip(".")
+        host = unquote(raw_host)
+        if "%" in host:
+            # Ambiguous double-encoding or malformed percent-escape in hostname.
+            yield "IMDS" if re.search(r"169\.254|169%2e254|%31%36%39", raw_host, re.IGNORECASE) else "PLAINTEXT_HTTP"
+            return
         if parts.password and _literal(parts.password):
             yield "HARDCODED_SECRET"
         addr = None
@@ -404,22 +409,24 @@ def _snapshot(root, scope, lock_path, scan):
         raise GuardError("Store the lock outside the scan scope.")
     while pending:
         path = pending.pop()
-        if path in seen:
+        rel_key = path.relative_to(root).as_posix()
+        if rel_key in seen:
             continue
-        seen.add(path)
+        seen.add(rel_key)
         if len(seen) > MAX_FILES:
             raise GuardError("Scan entry limit exceeded.")
         kind = _kind(path)
         if kind is None:
             continue
         if kind == "dir":
-            for child in path.iterdir():
-                _path(child.name)
-                pending.append(child)
-                if len(pending) > MAX_FILES:
-                    raise GuardError("Scan entry limit exceeded.")
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    _path(entry.name)
+                    pending.append(path / entry.name)
+                    if len(pending) > MAX_FILES:
+                        raise GuardError("Scan entry limit exceeded.")
             continue
-        name = path.relative_to(root).as_posix()
+        name = rel_key
         raw = _read(path)
         total += len(raw)
         if total > MAX_TOTAL:
