@@ -2,6 +2,8 @@
   "files": {},
   "paths": [
     ".cursor/mcp.json",
+    ".mcp.json",
+    ".vscode/mcp.json",
     "claude_desktop_config.json",
     "mcp.json",
     "skills"

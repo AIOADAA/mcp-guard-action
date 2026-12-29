@@ -46,5 +46,19 @@ runs:
             sys.exit(2)
         sys.path.insert(0, os.environ["GITHUB_ACTION_PATH"])
         from mcp_guard_action.cli import main
+        from mcp_guard_action.monitor import _root
+        if "GITHUB_WORKSPACE" in os.environ:
+            try:
+                workspace = _root(os.environ["GITHUB_WORKSPACE"])
+                os.chdir(workspace)
+                for key in ("GUARD_ROOT", "GUARD_BASE"):
+                    value = os.environ.get(key, "")
+                    if key == "GUARD_BASE" and not value:
+                        continue
+                    if not _root(value).resolve(strict=True).is_relative_to(workspace.resolve(strict=True)):
+                        raise ValueError
+            except (OSError, ValueError, RuntimeError):
+                print("MCP Guard: expected a directory inside GITHUB_WORKSPACE.", file=sys.stderr)
+                sys.exit(2)
         sys.exit(main())
         ' "${args[@]}"

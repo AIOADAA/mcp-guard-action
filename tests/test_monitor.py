@@ -2,12 +2,15 @@
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import tomllib
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import unquote
 
@@ -58,19 +61,56 @@ class Repo(unittest.TestCase):
             cwd=PROJECT, timeout=12, capture_output=True, encoding="utf-8", check=False,
         )
 
+    def special_entry(self, name, mode):
+        # Keep real directory enumeration when Windows cannot create this file type.
+        entry = self.write(name, "{}")
+        original = Path.lstat
+
+        def lstat(path):
+            return SimpleNamespace(st_mode=mode) if path == entry else original(path)
+
+        self.enterContext(patch.object(Path, "lstat", lstat))
+
     def link(self, target, link, directory=False):
         try:
             (self.root / link).symlink_to(self.root / target, target_is_directory=directory)
-        except (NotImplementedError, OSError):
-            self.skipTest("Creating symlinks requires OS support and permission.")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:  # ERROR_PRIVILEGE_NOT_HELD
+                raise
+            self.special_entry(link, stat.S_IFLNK)
 
 
 class Snapshots(Repo):
     def test_defaults_and_ignored_neighbors(self):
-        expected = ["mcp.json", ".cursor/mcp.json", "claude_desktop_config.json", SKILL]
-        for name in expected + ["other.json", ".cursor/other.json"]:
+        expected = [".mcp.json", ".vscode/mcp.json", "mcp.json", ".cursor/mcp.json",
+                    "claude_desktop_config.json", SKILL]
+        for name in expected + ["other.json", ".cursor/other.json", ".vscode/settings.json"]:
             self.write(name, {})
         self.assertEqual(set(self.init()["files"]), set(expected))
+
+    def test_new_configs_lifecycle(self):
+        for name in (".mcp.json", ".vscode/mcp.json"):
+            with self.subTest(name=name):
+                self.init()
+                path = self.write(name, {})
+                self.assertEqual(self.rules(), ["ADDED"])
+                self.init()
+                self.write(name, {"servers": {}})
+                self.assertEqual(self.rules(), ["MODIFIED"])
+                path.unlink()
+                self.assertEqual(self.rules(), ["REMOVED"])
+
+    def test_old_scope_until_refresh(self):
+        old = ["mcp.json", ".cursor/mcp.json", "claude_desktop_config.json", "skills"]
+        self.init(old)
+        self.write(".mcp.json", {})
+        self.write(".vscode/mcp.json", {})
+        self.assertEqual(self.check(), [])
+        self.write("mcp.json", {})
+        self.assertEqual(self.rules(), ["ADDED"])
+        self.assertEqual(self.init()["paths"], sorted(old + [".mcp.json", ".vscode/mcp.json"]))
+        self.write(".mcp.json", {"servers": {}})
+        self.assertEqual(self.rules(), ["MODIFIED"])
 
     def test_sha256_raw_bytes(self):
         raw = b"\xef\xbb\xbf{}\r\n"
@@ -241,10 +281,12 @@ class Safety(Repo):
                 method()
         self.assertEqual((self.root / "target").read_text(), "safe")
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO")
     def test_fifo_rejected_before_open(self):
-        os.mkfifo(self.root / "mcp.json")
-        with self.assertRaises(GuardError):
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "mcp.json")
+        else:
+            self.special_entry("mcp.json", stat.S_IFIFO)
+        with self.assertRaisesRegex(GuardError, "Special files"):
             self.init()
 
     def test_newline_path(self):
@@ -292,9 +334,55 @@ class Safety(Repo):
             self.init()
 
     def test_non_object_config(self):
-        self.write("mcp.json", [])
+        self.write("skills/tools.json", [])
+        self.init()
+        self.assertEqual(self.check(), [])
+        original = self.lock.read_bytes()
+        for name in monitor.MCP_CONFIG_PATHS:
+            for value in ([], False):
+                with self.subTest(name=name, value=value):
+                    path = self.write(name, value)
+                    with self.assertRaises(GuardError):
+                        self.init()
+                    self.assertEqual(self.lock.read_bytes(), original)
+                    path.unlink()
+
+    def test_lock_path_boundaries(self):
+        for valid, invalid in (("a" * 512, "a" * 513), ("a/" * 32 + "b", "a/" * 33 + "b")):
+            for name in (valid, invalid):
+                with self.subTest(name=name):
+                    data = {"version": 1, "paths": [name], "files": {name: {"sha256": "0" * 64}}}
+                    if name == valid:
+                        self.assertEqual(monitor._validate(data), data)
+                    else:
+                        with self.assertRaises(GuardError):
+                            monitor._validate(data)
+
+    def test_nested_duplicate_and_unknown_lock_fields(self):
+        self.write(SKILL, "sample")
+        data = self.init()
+        raw = self.lock.read_text(encoding="utf-8")
+        digest = data["files"][SKILL]["sha256"]
+        self.write(monitor.LOCK, raw.replace('"sha256":', f'"sha256":"{digest}","sha256":'))
         with self.assertRaises(GuardError):
-            self.init()
+            self.check()
+        data["files"][SKILL]["unknown"] = True
+        with self.assertRaises(GuardError):
+            self.check(data)
+
+    def test_reparse_parent_and_lock(self):
+        self.write(SKILL, "sample")
+        self.init()
+        original = Path.lstat
+        for target in (self.root / "skills", self.lock):
+            def lstat(path):
+                info = original(path)
+                if path == target:
+                    return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
+                return info
+            with self.subTest(target=target), patch.object(Path, "lstat", lstat):
+                with self.assertRaisesRegex(GuardError, "reparse"):
+                    self.check()
 
     def test_lock_version(self):
         bad = self.init()
@@ -410,6 +498,48 @@ class Descriptions(Repo):
 
 
 class Policy(Repo):
+    def test_metadata_exact_matches(self):
+        for host in ("metadata.google.internal", "METADATA.GOOGLE.INTERNAL.", "metadata.goog",
+                     "METADATA.GOOG.", "169.254.169.254", "169.254.170.2", "100.100.100.200",
+                     "fd00:ec2::254", "::ffff:169.254.169.254", "::ffff:100.100.100.200",
+                     "2852039166", "0xa9fea9fe", "0251.0376.0251.0376"):
+            with self.subTest(host=host):
+                self.assertIn("IMDS", monitor._text_rules(f"target {host} here"))
+                authority = f"[{host}]" if ":" in host else host
+                for scheme, expected in (("https", ["IMDS"]), ("http", ["IMDS", "PLAINTEXT_HTTP"])):
+                    url = f"{scheme}://{authority}/api"
+                    self.assertEqual(list(monitor._endpoint(url)), expected)
+                    self.assertEqual(set(monitor._text_rules(url)), set(expected))
+
+    def test_metadata_neighbors(self):
+        for host in ("notmetadata.goog", "metadata.google.internal.example.com", "sub.metadata.goog",
+                     "169.254.169.253", "169.254.170.20", "100.100.100.201", "fd00:ec2::255",
+                     "::ffff:169.254.170.3", "4294967296", "0251.0376.0251.0399", "example.com"):
+            with self.subTest(host=host):
+                authority = f"[{host}]" if ":" in host else host
+                url = f"https://{authority}/api"
+                self.assertEqual(list(monitor._endpoint(url)), [])
+                self.assertNotIn("IMDS", monitor._text_rules(f"{host} {url}"))
+
+    def test_metadata_zones_and_encoding(self):
+        for host in ("[::ffff:169.254.169.254%25eth0]", "[fd00:ec2::254%25eth0]",
+                     "[fd00:ec2::254%eth0]", "%31%36%39.254.169.254", "%2531%2536%2539.254.169.254",
+                     "metadata.goog%2E", "169.254.170.2%2e"):
+            with self.subTest(host=host):
+                url = f"https://{host}/"
+                self.assertEqual(list(monitor._endpoint(url)), ["IMDS"])
+                self.assertEqual(set(monitor._text_rules(url)), {"IMDS"})
+
+    def test_scheme_and_ambiguous_hosts(self):
+        for host in ("example%zz", "%25zz", "%2531%2532%2537.0.0.1", "[::1%]", "0127.0.0.09"):
+            with self.subTest(host=host):
+                self.assertEqual(list(monitor._endpoint(f"https://{host}/")), [])
+                self.assertEqual(list(monitor._endpoint(f"http://{host}/")), ["PLAINTEXT_HTTP"])
+        for host in ("[::1%25lo]", "[::1%lo]", "2130706433", "127.0.0.1:8080", "[::ffff:127.0.0.1]"):
+            for scheme in ("http", "https"):
+                self.assertEqual(list(monitor._endpoint(f"{scheme}://{host}/ok")), [])
+        self.assertIn("PLAINTEXT_HTTP", monitor._endpoint(r"http://127.0.0.1/a\b"))
+
     def test_npx_scoped_missing_version(self):
         self.assertEqual(self.server(command="npx", args=["-y", "@acme/read"]), ["UNPINNED_NPX"])
 
@@ -576,6 +706,30 @@ class Policy(Repo):
         self.assertEqual(self.rules(), ["ADDED", "SR-09", "PLAINTEXT_HTTP"])
 
 
+class Action(Repo):
+    def test_workspace_boundary(self):
+        action = (PROJECT / "action.yml").read_text(encoding="utf-8")
+        code = textwrap.dedent(action.split("python3 -I -S -c '", 1)[1].split("' \"${args[@]}\"", 1)[0])
+        workspace = self.root / "workspace"
+        inside = workspace / "-candidate dir"
+        inside.mkdir(parents=True)
+        init_lock(root=inside)
+        self.init()
+        for root, base, status in ((inside.name, "", 0), (str(inside), inside.name, 0),
+                                   (str(self.root), "", 2), (inside.name, str(self.root), 2),
+                                   ("..", "", 2)):
+            with self.subTest(root=root, base=base):
+                env = dict(os.environ, GITHUB_WORKSPACE=str(workspace), GITHUB_ACTION_PATH=str(PROJECT),
+                           GUARD_ROOT=root, GUARD_BASE=base)
+                args = [sys.executable, "-I", "-S", "-c", code, "check", f"--root={root}"]
+                if base:
+                    args.append(f"--baseline-root={base}")
+                result = subprocess.run(args, cwd=self.root, env=env, capture_output=True, text=True, timeout=12)
+                self.assertEqual(result.returncode, status, result.stderr)
+                if status:
+                    self.assertEqual(result.stderr, "MCP Guard: expected a directory inside GITHUB_WORKSPACE.\n")
+
+
 class Outputs(Repo):
     def test_text(self):
         self.skill("line1\n<!-- eval -->")
@@ -583,9 +737,9 @@ class Outputs(Repo):
 
     def test_github_property_escaping(self):
         item = {"rule": "ADDED", "path": "a%b,c:d\r\n::notice::", "line": 2}
-        result = reporters.gha([item])
+        result = reporters.gha([item], "p%,:\r\n/")
         self.assertEqual(len(result.splitlines()), 1)
-        self.assertIn("file=a%25b%2Cc%3Ad%0D%0A%3A%3Anotice%3A%3A,line=2", result)
+        self.assertIn("file=p%25%2C%3A%0D%0A/a%25b%2Cc%3Ad%0D%0A%3A%3Anotice%3A%3A,line=2", result)
 
     def test_github_prefix(self):
         self.skill("<!-- eval -->")

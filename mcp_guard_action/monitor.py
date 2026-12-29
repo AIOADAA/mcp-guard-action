@@ -12,7 +12,8 @@ import unicodedata
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
-DEFAULT_PATHS = ("mcp.json", ".cursor/mcp.json", "claude_desktop_config.json", "skills")
+MCP_CONFIG_PATHS = (".mcp.json", ".vscode/mcp.json", "mcp.json", ".cursor/mcp.json", "claude_desktop_config.json")
+DEFAULT_PATHS = (*MCP_CONFIG_PATHS, "skills")
 LOCK = "mcp.lock.json"
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
@@ -143,7 +144,12 @@ def _encode(data):
 
 # The patterns below identify indicators only. Matches never become output strings.
 _HTTP = re.compile(r"""(?i)\bhttps?://[^\s<>"'`]+""")
-_IMDS = re.compile(r"(?<![\d.])169\.254\.169\.254(?!\d|\.\d)")
+_METADATA = {"metadata.google.internal", "metadata.goog", "169.254.169.254",
+             "169.254.170.2", "100.100.100.200", "fd00:ec2::254"}
+_HOST_TOKEN = re.compile(
+    r"(?i)(?<![\w.-])(?:metadata\.[\w.-]+|(?<!:)[a-f0-9]{0,4}:[a-f0-9]{0,4}:[a-f0-9.:]+(?:%[\w.-]+)?|"
+    r"(?<!::)[0-9][a-f0-9x.]*)(?![\w.-])"
+)
 _COMMENT = re.compile(r"<!--(.*?)(?:-->|$)", re.DOTALL)
 _SHELL = re.compile(
     r"\bIFS\b|\beval\b|\bbase64\s+(?:-d|--decode)\s*\|\s*(?:/[\w./-]+/)?(?:ba|da|z|k)?sh\b",
@@ -193,9 +199,9 @@ def _parse_whatwg_ipv4(host):
         if not part:
             return None
         try:
-            if part.lower().startswith("0x"):
+            if re.fullmatch(r"0[xX][0-9a-fA-F]+", part):
                 nums.append(int(part, 16))
-            elif part.startswith("0") and len(part) > 1 and all(c in "01234567" for c in part):
+            elif part.startswith("0") and len(part) > 1 and part.isascii() and part.isdigit():
                 nums.append(int(part, 8))
             elif part.isascii() and part.isdigit():
                 nums.append(int(part, 10))
@@ -222,33 +228,49 @@ def _parse_whatwg_ipv4(host):
     return ipaddress.IPv4Address(val)
 
 
+def _host_identity(host):
+    """Return canonical host and loopback status without resolving names."""
+    host = host.lower().rstrip(".")
+    if ":" in host:
+        literal, separator, zone = host.partition("%")
+        if separator and not re.fullmatch(r"[a-z0-9_.~-]+", zone):
+            return host, False
+        try:
+            ipv6 = ipaddress.IPv6Address(literal)
+        except ValueError:
+            return host, False
+        addr = ipv6.ipv4_mapped or ipv6
+    else:
+        addr = _parse_whatwg_ipv4(host)
+        if addr is None:
+            return host, host == "localhost"
+    return str(addr), addr.is_loopback
+
+
 def _endpoint(url):
-    has_backslash = "\\" in url
+    http = url.lower().startswith("http://")
+    local = False
     try:
         parts = urlsplit(url)
-        raw_host = (parts.hostname or "").lower().rstrip(".")
-        host = unquote(raw_host)
-        if "%" in host:
-            # Ambiguous double-encoding or malformed percent-escape in hostname.
-            yield "IMDS" if re.search(r"169\.254|169%2e254|%31%36%39", raw_host, re.IGNORECASE) else "PLAINTEXT_HTTP"
-            return
         if parts.password and _literal(parts.password):
             yield "HARDCODED_SECRET"
-        addr = None
-        try:
-            parsed = ipaddress.ip_address(host)
-            addr = getattr(parsed, "ipv4_mapped", None) or parsed
-        except ValueError:
-            addr = _parse_whatwg_ipv4(host)
-        if addr is not None:
-            local = addr.is_loopback and not has_backslash
-            if str(addr) == "169.254.169.254":
-                yield "IMDS"
+        raw = parts.hostname or ""
+        if ":" in raw:
+            # Bracketed IPv6 may use a literal % or %25 before the interface name.
+            host = raw.replace("%25", "%", 1)
+            ambiguous = False
         else:
-            local = (host == "localhost") and not has_backslash
+            # Recognize escaped percent signs for metadata detection only. Never
+            # grant a loopback exemption to a double-encoded or malformed host.
+            host = unquote(re.sub(r"%25(?=[0-9a-fA-F]{2})", "%", raw))
+            ambiguous = "%25" in raw or "%" in host
+        identity, local = _host_identity(host)
+        local = local and not ambiguous
+        if identity in _METADATA:
+            yield "IMDS"
     except ValueError:
-        local = False
-    if url.lower().startswith("http://") and not local:
+        pass
+    if http and (not local or "\\" in url):
         yield "PLAINTEXT_HTTP"
 
 
@@ -288,7 +310,7 @@ def _command(command, args):
 def _text_rules(text):
     for match in _HTTP.finditer(text):
         yield from _endpoint(match[0])
-    if _IMDS.search(text):
+    if any(_host_identity(m[0])[0] in _METADATA for m in _HOST_TOKEN.finditer(text)):
         yield "IMDS"
     if _TOKEN.search(text) or any(_literal(m[1]) for m in _BEARER.finditer(text)):
         yield "HARDCODED_SECRET"
@@ -349,7 +371,7 @@ def _inspect(raw, name, scan):
     descriptions, hits = [], {}
     if name.lower().endswith(".json"):
         data = _json(raw)
-        if name in DEFAULT_PATHS[:3] and not isinstance(data, dict):
+        if name in MCP_CONFIG_PATHS and not isinstance(data, dict):
             raise GuardError("Expected an MCP configuration object.")
         for trail, item in _walk_json(data):
             if "description" in item:

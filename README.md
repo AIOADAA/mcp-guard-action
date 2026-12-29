@@ -22,7 +22,9 @@ For a separate project, run `python -m mcp_guard_action init --root /path/to/rep
 
 ### What the lock records
 
-The default scope is `mcp.json`, `.cursor/mcp.json`, `claude_desktop_config.json` and all regular files recursively under `skills/`, including hidden files. Use `init mcp.json skills other/tools.json` to **replace** this scope. A single `.` selects the defaults. `check` inherits the saved scope and rejects an explicitly different one. Paths and the lock are relative to the specified root. Keep the lock outside watched directories.
+The default scope is `.mcp.json`, `.vscode/mcp.json`, `mcp.json`, `.cursor/mcp.json`, `claude_desktop_config.json` and all regular files recursively under `skills/`, including hidden files. Each of the five configuration files must contain a JSON object. Use `init mcp.json skills other/tools.json` to **replace** this scope. A single `.` selects the defaults. `check` inherits the saved scope and rejects an explicitly different one. Paths and the lock are relative to the specified root. Keep the lock outside watched directories.
+
+**Upgrading to 1.1:** Existing locks retain their saved paths. To expand the old four-path default, run `python -m mcp_guard_action init` on a trusted checkout. For a custom scope, pass the full list of paths you want to keep, including any new ones. Review the paths and hashes in the diff. Expect `LOCK_CHANGED` when comparing the refreshed lock with the previous baseline.
 
 `init` atomically replaces the lock with sorted paths, raw-byte SHA-256 hashes and optional description fingerprints. There are no timestamps, tool names or config values in the lock. Keep credentials out of filenames because paths are visible in the lock and reports. `check` leaves the lock untouched and runs policy checks even on unchanged files.
 
@@ -37,10 +39,12 @@ The default scope is `mcp.json`, `.cursor/mcp.json`, `claude_desktop_config.json
 | `ADDED`, `REMOVED`, `MODIFIED` | Review file changes, including whitespace, line endings and binary changes. |
 | `TOOL_RUG_PULL` | A description was added, removed, reassigned or edited in a tracked file. Inspect the new instructions. Reordering named tools alone keeps this fingerprint stable. |
 | `UNPINNED_NPX`, `UNPINNED_UVX` | Prefer exact releases such as `@scope/tool@1.2.3` for npx and `tool@1.2.3` or `--from tool==1.2.3` for uvx. |
-| `PLAINTEXT_HTTP`, `IMDS` | Review remote HTTP URLs and references to `169.254.169.254`. The HTTP rule exempts localhost and literal loopback IPs. |
+| `PLAINTEXT_HTTP`, `IMDS` | Review remote or ambiguous HTTP URLs and cloud metadata references. The HTTP rule exempts unambiguous localhost and literal loopback IPs. HTTPS can still trigger `IMDS`. |
 | `HARDCODED_SECRET` | Review credential-like fields, headers, command flags, URL passwords and common token shapes. Replace exposed credentials and rotate them. Recognized references such as `${TOKEN}` are allowed. |
 | `SR-09` | Inspect HTML comments containing a base64 decode pipe to a shell, IFS or eval. |
 | `LOCK_CHANGED` | With `--baseline-root`, the candidate lock differs byte-for-byte from the trusted copy or is missing. |
+
+`IMDS` checks URLs and plain text offline, without DNS lookups. It matches `metadata.google.internal` and `metadata.goog` exactly, ignoring case and a trailing dot, plus `169.254.169.254`, `169.254.170.2`, `100.100.100.200` and `fd00:ec2::254`. It recognizes IPv4-mapped IPv6, IPv6 zone IDs and decimal, hexadecimal and octal IPv4 forms.
 
 ### Reports and Python API
 
@@ -94,7 +98,9 @@ python -m unittest -v tests.test_monitor
 
 저장소를 분리해 두었다면 신뢰하는 도구 폴더에서 두 명령에 같은 `--root 대상폴더`를 지정합니다. 설치 없이 실행할 수 있습니다. `python -m pip install .`로 설치하면 `mcp-guard-action` 명령도 사용할 수 있습니다.
 
-기본 검사 대상은 `mcp.json`, `.cursor/mcp.json`, `claude_desktop_config.json`과 `skills/` 아래의 모든 일반 파일입니다. 숨김 파일도 포함합니다. 대상이 비어 있어도 기준 파일이 만들어지므로 처음에는 파일 수를 확인하세요. 나중에 새 파일이 생기면 추가로 기록됩니다.
+기본 검사 대상은 `.mcp.json`, `.vscode/mcp.json`, `mcp.json`, `.cursor/mcp.json`, `claude_desktop_config.json`과 `skills/` 아래의 모든 일반 파일입니다. 숨김 파일도 포함합니다. 다섯 설정 파일의 최상위 값은 JSON 객체여야 합니다. 대상이 비어 있어도 기준 파일이 만들어지므로 처음에는 파일 수를 확인하세요. 나중에 새 파일이 생기면 추가로 기록됩니다.
+
+**1.1로 업그레이드할 때:** 기존 기준 파일의 검사 범위는 그대로 유지됩니다. 이전 기본 경로 4개를 새 기본 범위로 넓히려면 신뢰할 수 있는 체크아웃에서 `python -m mcp_guard_action init`을 실행하세요. 경로를 직접 지정했다면 유지할 경로와 새 경로를 모두 `init`에 전달하세요. 변경 내역에서 경로와 해시를 검토하세요. 갱신한 기준 파일을 이전 파일과 비교하면 `LOCK_CHANGED`가 표시됩니다.
 
 `init mcp.json skills other/tools.json`처럼 경로를 직접 지정하면 기본 목록을 교체합니다. `check`는 저장된 목록을 사용합니다. 기준 파일은 검사 폴더 밖에 두세요. `init`은 상대 경로, 파일의 SHA-256 해시와 설명문 지문을 정렬해 `mcp.lock.json`에 저장합니다. 검사 결과와 기준 파일에는 경로가 들어가므로 파일명에 인증 정보를 넣지 마세요.
 
@@ -109,7 +115,8 @@ python -m unittest -v tests.test_monitor
 - `ADDED`, `REMOVED`, `MODIFIED`는 파일 추가·삭제·변경을 뜻합니다. 줄바꿈이나 공백만 달라도 해시가 달라집니다.
 - `TOOL_RUG_PULL`이 나오면 도구 설명이나 지시문이 어떻게 바뀌었는지 확인하세요. JSON의 문자열 `description`과 Markdown·YAML의 간단한 `description:` 블록을 비교합니다.
 - `UNPINNED_NPX`와 `UNPINNED_UVX`는 버전이 고정되지 않은 실행 명령을 표시합니다. npx는 `@scope/tool@1.2.3`, uvx는 `tool@1.2.3` 또는 `--from tool==1.2.3`처럼 정확한 버전을 지정하세요.
-- `PLAINTEXT_HTTP`는 루프백 이외의 평문 HTTP 주소를, `IMDS`는 `169.254.169.254` 참조를 표시합니다.
+- `PLAINTEXT_HTTP`는 외부 주소나 호스트가 불분명한 HTTP URL을 표시합니다. HTTPS에서도 `IMDS`는 나올 수 있습니다.
+- `IMDS`는 DNS 조회 없이 URL과 일반 텍스트에서 `metadata.google.internal`, `metadata.goog`와 정확히 일치하는 호스트를 찾습니다. 대소문자와 끝의 점은 무시합니다. IP 주소는 `169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `fd00:ec2::254`를 검사합니다. IPv4 매핑 IPv6, 영역 ID가 붙은 IPv6, 10진수·16진수·8진수 IPv4 표기도 인식합니다.
 - `HARDCODED_SECRET`은 인증 정보로 보이는 값을 발견했다는 뜻입니다. 설정에서 제거하고 노출된 키를 교체하세요. `${TOKEN}` 같은 변수 참조는 허용합니다.
 - `SR-09`는 HTML 주석 안에서 base64 디코딩 결과를 셸로 넘기는 구문, IFS 또는 eval을 발견했을 때 표시합니다.
 - `LOCK_CHANGED`는 별도 기준 폴더와 비교할 때 검사 대상의 기준 파일이 다르거나 사라진 경우입니다.
